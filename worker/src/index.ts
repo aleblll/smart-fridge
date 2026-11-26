@@ -1177,11 +1177,32 @@ export async function runDailyDigestNotifications(
   };
 }
 
+async function parseJsonBody(
+  request: Request,
+  allowEmpty = false
+): Promise<{ ok: true; data: any } | { ok: false }> {
+  try {
+    const raw = await request.text();
+    if (!raw.trim()) {
+      return allowEmpty ? { ok: true, data: {} } : { ok: false };
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      return { ok: false };
+    }
+    return { ok: true, data: parsed };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const corsHeaders = getCorsHeaders(request);
-    const clientIP = request.headers.get('CF-Connecting-IP') || '127.0.0.1';
+
+    try {
+      const clientIP = request.headers.get('CF-Connecting-IP') || '127.0.0.1';
 
     // Normalize pathname to support routes both with and without /api prefix
     let normalizedPath = url.pathname;
@@ -1238,7 +1259,8 @@ export default {
           telegramResponse: tgData
         }, 200, corsHeaders);
       } catch (err: any) {
-        return jsonResponse({ error: err.message, webhookUrl }, 502, corsHeaders);
+        console.error('[Worker Webhook Setup] error:', err);
+        return jsonResponse({ error: 'Failed to configure Telegram webhook', code: 'UPSTREAM_ERROR', webhookUrl }, 502, corsHeaders);
       }
     }
 
@@ -1626,10 +1648,11 @@ export default {
     if (request.method === 'POST' && (claimMatch || isLegacyClaim)) {
       let inviteCode = claimMatch ? claimMatch[1] : '';
       if (isLegacyClaim) {
-        try {
-          const body = await request.json() as any;
-          inviteCode = body?.code || '';
-        } catch {}
+        const parsed = await parseJsonBody(request, true);
+        if (!parsed.ok) {
+          return jsonResponse({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400, corsHeaders);
+        }
+        inviteCode = parsed.data?.code || '';
       }
 
       if (!inviteCode) {
@@ -1684,11 +1707,13 @@ export default {
     if (request.method === 'POST' && (inviteCreateMatch || isLegacyInviteCreate)) {
       let fridgeId = inviteCreateMatch ? inviteCreateMatch[1] : '';
       let maxUses = 10;
-      try {
-        const body = await request.json() as any;
-        if (body?.max_uses) maxUses = Math.max(1, Math.min(100, Number(body.max_uses) || 10));
-        if (isLegacyInviteCreate && body?.fridge_id) fridgeId = body.fridge_id;
-      } catch {}
+      const parsedInviteCreate = await parseJsonBody(request, true);
+      if (!parsedInviteCreate.ok) {
+        return jsonResponse({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400, corsHeaders);
+      }
+      const inviteCreateBody = parsedInviteCreate.data;
+      if (inviteCreateBody?.max_uses) maxUses = Math.max(1, Math.min(100, Number(inviteCreateBody.max_uses) || 10));
+      if (isLegacyInviteCreate && inviteCreateBody?.fridge_id) fridgeId = inviteCreateBody.fridge_id;
 
       if (!fridgeId) {
         return jsonResponse({ error: 'Missing fridge_id', code: 'INVALID_PAYLOAD' }, 400, corsHeaders);
@@ -1806,8 +1831,12 @@ export default {
 
         // POST /api/fridges/:id/shopping
         if (request.method === 'POST' && !subId) {
+          const parsedBody = await parseJsonBody(request, false);
+          if (!parsedBody.ok) {
+            return jsonResponse({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400, corsHeaders);
+          }
           try {
-            const body = await request.json() as any;
+            const body = parsedBody.data;
             const payload = body?.item || body;
             const name = String(payload?.name || '').trim();
             if (!name) {
@@ -1838,16 +1867,18 @@ export default {
               item: { id, fridge_id: fridgeId, name, canonical_name: canonical, storage_type: storageType, quantity, unit, shelf_life_days: shelfLifeDays, is_checked: isChecked, created_at: now }
             }, 201, corsHeaders);
           } catch (e: any) {
-            return jsonResponse({ error: e.message || 'Bad Request', code: 'BAD_REQUEST' }, 400, corsHeaders);
+            console.error('[Worker Shopping] POST error:', e);
+            return jsonResponse({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }, 500, corsHeaders);
           }
         }
 
         // POST /api/fridges/:id/shopping/transfer
         if (request.method === 'POST' && subId === 'transfer') {
-          let body: any = null;
-          try {
-            body = await request.json();
-          } catch {}
+          const parsedTransfer = await parseJsonBody(request, true);
+          if (!parsedTransfer.ok) {
+            return jsonResponse({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400, corsHeaders);
+          }
+          const body = parsedTransfer.data;
 
           const clientProductIdMap = new Map<string, string>();
           if (body) {
@@ -1954,7 +1985,11 @@ export default {
 
         // PATCH /api/fridges/:id/shopping/:itemId
         if (request.method === 'PATCH' && subId && subId !== 'transfer') {
-          const body = await request.json() as any;
+          const parsedBody = await parseJsonBody(request, false);
+          if (!parsedBody.ok) {
+            return jsonResponse({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400, corsHeaders);
+          }
+          const body = parsedBody.data;
           const payload = body?.item || body;
           const existing = await db.prepare('SELECT * FROM shopping_items WHERE id = ? AND fridge_id = ?').bind(subId, fridgeId).first<any>();
           if (!existing) {
@@ -2047,15 +2082,20 @@ export default {
               }));
               return jsonResponse({ success: true, products }, 200, corsHeaders);
             } catch (err2: any) {
-              return jsonResponse({ error: e.message || 'Failed to fetch products', code: 'DATABASE_ERROR' }, 500, corsHeaders);
+              console.error('[Worker Products] Fallback GET products error:', err2);
+              return jsonResponse({ error: 'Failed to fetch products', code: 'DATABASE_ERROR' }, 500, corsHeaders);
             }
           }
         }
 
         // Route: POST /api/fridges/:id/products/batch
         if (request.method === 'POST' && productId === 'batch') {
+          const parsedBatch = await parseJsonBody(request, false);
+          if (!parsedBatch.ok) {
+            return jsonResponse({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400, corsHeaders);
+          }
           try {
-            const body = await request.json() as any;
+            const body = parsedBatch.data;
             const items = Array.isArray(body?.items) ? body.items : [];
             if (items.length === 0) {
               return jsonResponse({ error: 'Items array must not be empty', code: 'INVALID_PAYLOAD' }, 400, corsHeaders);
@@ -2182,14 +2222,19 @@ export default {
 
             return jsonResponse({ success: true, count: createdProducts.length, products: createdProducts }, 201, corsHeaders);
           } catch (e: any) {
-            return jsonResponse({ error: e.message || 'Bad Request', code: 'BAD_REQUEST' }, 400, corsHeaders);
+            console.error('[Worker Products] Batch POST error:', e);
+            return jsonResponse({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }, 500, corsHeaders);
           }
         }
 
         // Route: POST /api/fridges/:id/products (Single)
         if (request.method === 'POST' && !productId) {
+          const parsedSingle = await parseJsonBody(request, false);
+          if (!parsedSingle.ok) {
+            return jsonResponse({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400, corsHeaders);
+          }
           try {
-            const body = await request.json() as any;
+            const body = parsedSingle.data;
             const payload = body?.item || body;
 
             // 1. Validate name
@@ -2342,12 +2387,17 @@ export default {
 
             return jsonResponse({ success: true, product: createdProduct }, 201, corsHeaders);
           } catch (e: any) {
-            return jsonResponse({ error: e.message || 'Bad Request', code: 'BAD_REQUEST' }, 400, corsHeaders);
+            console.error('[Worker Products] Single POST error:', e);
+            return jsonResponse({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }, 500, corsHeaders);
           }
         }
 
         // Route: PATCH /api/fridges/:id/products/:productId
         if (request.method === 'PATCH' && productId && productId !== 'batch') {
+          const parsedPatch = await parseJsonBody(request, false);
+          if (!parsedPatch.ok) {
+            return jsonResponse({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400, corsHeaders);
+          }
           try {
             const existingProduct = await db.prepare(
               'SELECT * FROM products WHERE id = ? AND fridge_id = ? AND deleted_at IS NULL'
@@ -2357,7 +2407,7 @@ export default {
               return jsonResponse({ error: 'Product not found', code: 'PRODUCT_NOT_FOUND' }, 404, corsHeaders);
             }
 
-            const body = await request.json() as any;
+            const body = parsedPatch.data;
             const payload = body?.item || body;
 
             let name = existingProduct.name;
@@ -2472,7 +2522,8 @@ export default {
 
             return jsonResponse({ success: true, product: updatedRow }, 200, corsHeaders);
           } catch (e: any) {
-            return jsonResponse({ error: e.message || 'Bad Request', code: 'BAD_REQUEST' }, 400, corsHeaders);
+            console.error('[Worker Products] PATCH error:', e);
+            return jsonResponse({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }, 500, corsHeaders);
           }
         }
 
@@ -2496,8 +2547,12 @@ export default {
       }
     }
 
-    // Default 404
-    return jsonResponse({ error: 'Not Found', path: url.pathname }, 404, corsHeaders);
+      // Default 404
+      return jsonResponse({ error: 'Not Found', path: url.pathname }, 404, corsHeaders);
+    } catch (err) {
+      console.error('[Worker Unhandled Error]', err);
+      return jsonResponse({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }, 500, corsHeaders);
+    }
   },
 
   async scheduled(event: ScheduledEvent, env: Env, ctx?: ExecutionContext): Promise<void> {

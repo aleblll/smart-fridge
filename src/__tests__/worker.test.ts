@@ -1306,5 +1306,49 @@ describe('Cloudflare Worker Gateway & DTO Sanitizer', () => {
       const updatedData = await ownerUpdate.json() as any;
       expect(updatedData.product.name).toBe('Молоко Семьи А Обновлено');
     });
+
+    it('Error boundary: should return 400 INVALID_JSON on malformed JSON in PATCH /shopping/:itemId', async () => {
+      const initDataA = await generateValidTelegramInitData(userA, TEST_BOT_TOKEN);
+      const resA = await worker.fetch(new Request('https://edge.fridge.tma/api/fridges/my', {
+        headers: { 'Authorization': `tma ${initDataA}` },
+      }), env);
+      const fridgeA = ((await resA.json()) as any).fridges[0].id;
+
+      const badJsonRes = await worker.fetch(new Request(`https://edge.fridge.tma/api/fridges/${fridgeA}/shopping/item-1`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `tma ${initDataA}`,
+        },
+        body: '{bad json',
+      }), env);
+      expect(badJsonRes.status).toBe(400);
+      const errData = await badJsonRes.json() as any;
+      expect(errData.code).toBe('INVALID_JSON');
+    });
+
+    it('Error boundary: should catch unexpected DB errors and return masked 500 INTERNAL_ERROR', async () => {
+      const initDataA = await generateValidTelegramInitData(userA, TEST_BOT_TOKEN);
+      // Warm up ensureD1Schema so schemaEnsured is true
+      await worker.fetch(new Request('https://edge.fridge.tma/api/health'), env);
+
+      const throwingEnv = {
+        ...env,
+        DB: {
+          prepare: () => {
+            throw new Error('SECRET_SQLITE_INTERNAL_DETAIL');
+          },
+        } as any,
+      };
+
+      const res = await worker.fetch(new Request('https://edge.fridge.tma/api/fridges/my', {
+        headers: { 'Authorization': `tma ${initDataA}` },
+      }), throwingEnv);
+      expect(res.status).toBe(500);
+      const body = await res.json() as any;
+      expect(body.code).toBe('INTERNAL_ERROR');
+      expect(body.error).toBe('Internal Server Error');
+      expect(JSON.stringify(body)).not.toContain('SECRET_SQLITE_INTERNAL_DETAIL');
+    });
   });
 });
