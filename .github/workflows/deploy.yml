@@ -26,6 +26,15 @@ jobs:
           rm -f package-lock.json frontend/package-lock.json worker/package-lock.json
           npm install --include=optional
 
+      - name: Lint frontend
+        run: npm run lint
+
+      - name: Typecheck frontend and worker
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
       - name: Build frontend
         run: npm run build --workspace=frontend
 
