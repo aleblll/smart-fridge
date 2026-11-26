@@ -1,4 +1,4 @@
-import type { FridgeSummary, ProductItem, ShoppingItem, FridgePresetItem } from '@/types';
+import type { ApiResponse, FridgeSummary, ProductItem, ShoppingItem, FridgePresetItem } from '@/types';
 import { api } from '@/lib/api';
 import { logger } from '@/lib/logger';
 
@@ -14,8 +14,36 @@ export interface QueuedMutation {
   type: 'ADD' | 'UPDATE' | 'DELETE' | 'SHOPPING_ADD' | 'SHOPPING_UPDATE' | 'SHOPPING_DELETE';
   fridgeId: string;
   productId: string;
-  payload?: Partial<ProductItem> | Partial<ShoppingItem>;
+  payload?: (Partial<ProductItem> & { delta_consumed?: number }) | Partial<ShoppingItem>;
   timestamp: number;
+}
+
+function isAuthFailure(res: Pick<ApiResponse<unknown>, 'status' | 'code'>): boolean {
+  return (
+    res.status === 401 ||
+    res.code === 'AUTH_EXPIRED' ||
+    res.code === 'INVALID_SIGNATURE' ||
+    res.code === 'MISSING_INIT_DATA'
+  );
+}
+
+function isRetryableFailure(res: Pick<ApiResponse<unknown>, 'status' | 'code'>): boolean {
+  return (
+    res.code === 'NETWORK_ERROR' ||
+    res.status === 408 ||
+    res.status === 429 ||
+    (typeof res.status === 'number' && res.status >= 500)
+  );
+}
+
+function notifySyncErrorToast(error?: string): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('smart_fridge_toast', {
+        detail: { message: `Ошибка синхронизации: ${error || 'не удалось применить'}` },
+      })
+    );
+  }
 }
 
 let isProcessingQueue = false;
@@ -367,15 +395,19 @@ export const storage = {
         logger.sync(`Product added to D1: ${product.name} (${product.id})`);
         return res.data.product;
       }
-      // If server returned network/server error, queue mutation
-      this.enqueueMutation({
-        id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        type: 'ADD',
-        fridgeId,
-        productId: product.id,
-        payload: product,
-        timestamp: Date.now(),
-      });
+      if (isRetryableFailure(res) || isAuthFailure(res)) {
+        this.enqueueMutation({
+          id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          type: 'ADD',
+          fridgeId,
+          productId: product.id,
+          payload: product,
+          timestamp: Date.now(),
+        });
+      } else {
+        logger.warn('STORAGE', `Non-retryable error adding product ${product.id}: ${res.error}`);
+        notifySyncErrorToast(res.error);
+      }
     } catch {
       this.enqueueMutation({
         id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -431,22 +463,31 @@ export const storage = {
     }
 
     // 2. Send API request
-    const { delta_consumed: _, ...apiUpdates } = updates;
-    void _;
     try {
-      const res = await api.updateProduct(fridgeId, productId, apiUpdates);
+      const res = await api.updateProduct(fridgeId, productId, updates);
       if (res.success && res.data?.product) {
+        const serverProduct = res.data.product;
+        const latest = this.getInitialProducts(fridgeId) || [];
+        const syncedList = latest.some((p) => p.id === productId)
+          ? latest.map((p) => (p.id === productId ? serverProduct : p))
+          : [serverProduct, ...latest];
+        this.saveProductsLocally(fridgeId, syncedList);
         logger.sync(`Product updated in D1: ${productId}`);
-        return res.data.product;
+        return serverProduct;
       }
-      this.enqueueMutation({
-        id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        type: 'UPDATE',
-        fridgeId,
-        productId,
-        payload: updates,
-        timestamp: Date.now(),
-      });
+      if (isRetryableFailure(res) || isAuthFailure(res)) {
+        this.enqueueMutation({
+          id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          type: 'UPDATE',
+          fridgeId,
+          productId,
+          payload: updates,
+          timestamp: Date.now(),
+        });
+      } else {
+        logger.warn('STORAGE', `Non-retryable error updating product ${productId}: ${res.error}`);
+        notifySyncErrorToast(res.error);
+      }
     } catch {
       this.enqueueMutation({
         id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -477,13 +518,18 @@ export const storage = {
         logger.sync(`Product deleted in D1: ${productId}`);
         return;
       }
-      this.enqueueMutation({
-        id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        type: 'DELETE',
-        fridgeId,
-        productId,
-        timestamp: Date.now(),
-      });
+      if (isRetryableFailure(res) || isAuthFailure(res)) {
+        this.enqueueMutation({
+          id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          type: 'DELETE',
+          fridgeId,
+          productId,
+          timestamp: Date.now(),
+        });
+      } else {
+        logger.warn('STORAGE', `Non-retryable error deleting product ${productId}: ${res.error}`);
+        notifySyncErrorToast(res.error);
+      }
     } catch {
       this.enqueueMutation({
         id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -542,11 +588,15 @@ export const storage = {
 
     for (const item of queue) {
       try {
-        let res: { success: boolean; code?: string; error?: string };
+        let res: ApiResponse<unknown>;
         if (item.type === 'ADD') {
           res = await api.addProduct(item.fridgeId, (item.payload as Partial<ProductItem>) || {});
         } else if (item.type === 'UPDATE') {
-          res = await api.updateProduct(item.fridgeId, item.productId, (item.payload as Partial<ProductItem>) || {});
+          res = await api.updateProduct(
+            item.fridgeId,
+            item.productId,
+            (item.payload as Partial<ProductItem> & { delta_consumed?: number }) || {}
+          );
         } else if (item.type === 'DELETE') {
           res = await api.deleteProduct(item.fridgeId, item.productId);
         } else if (item.type === 'SHOPPING_ADD') {
@@ -561,22 +611,29 @@ export const storage = {
 
         if (res.success) {
           logger.sync(`Offline mutation replayed successfully: [${item.type}] ${item.productId}`);
-        } else if (res.code === 'NETWORK_ERROR') {
-          // Still offline, retain this and all remaining mutations
+        } else if (isAuthFailure(res)) {
+          logger.warn('STORAGE', `Auth expired while replaying [${item.type}] ${item.productId}; retaining queue`);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('smart_fridge_auth_expired', {
+                detail: { code: res.code || 'HTTP_401', error: res.error },
+              })
+            );
+          }
+          remainingQueue.push(item);
+          const index = queue.indexOf(item);
+          remainingQueue.push(...queue.slice(index + 1));
+          break;
+        } else if (isRetryableFailure(res)) {
+          // Still offline or temporary server error (5xx / 429 / 408), retain this and all remaining mutations
           remainingQueue.push(item);
           const index = queue.indexOf(item);
           remainingQueue.push(...queue.slice(index + 1));
           break;
         } else {
-          // Client or 4xx error (e.g. not found), discard mutation to avoid stuck queue
+          // Definitive 4xx client error (e.g. 400/403/404/422), discard mutation to avoid stuck queue
           logger.warn('STORAGE', `Discarding failing mutation [${item.type}] ${item.productId}: ${res.error}`);
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('smart_fridge_toast', {
-                detail: { message: `Ошибка синхронизации: ${res.error || 'не удалось применить'}` },
-              })
-            );
-          }
+          notifySyncErrorToast(res.error);
         }
       } catch {
         remainingQueue.push(item);
@@ -710,14 +767,18 @@ export const storage = {
     try {
       const res = await api.addShoppingItem(fridgeId, fullItem);
       if (!res.success) {
-        this.enqueueMutation({
-          id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          type: 'SHOPPING_ADD',
-          fridgeId,
-          productId: id,
-          payload: fullItem,
-          timestamp: Date.now(),
-        });
+        if (isRetryableFailure(res) || isAuthFailure(res)) {
+          this.enqueueMutation({
+            id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            type: 'SHOPPING_ADD',
+            fridgeId,
+            productId: id,
+            payload: fullItem,
+            timestamp: Date.now(),
+          });
+        } else {
+          notifySyncErrorToast(res.error);
+        }
       }
     } catch {
       this.enqueueMutation({
@@ -748,14 +809,18 @@ export const storage = {
     try {
       const res = await api.updateShoppingItem(fridgeId, itemId, { is_checked: isChecked ? 1 : 0 });
       if (!res.success) {
-        this.enqueueMutation({
-          id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          type: 'SHOPPING_UPDATE',
-          fridgeId,
-          productId: itemId,
-          payload: { is_checked: isChecked ? 1 : 0 },
-          timestamp: Date.now(),
-        });
+        if (isRetryableFailure(res) || isAuthFailure(res)) {
+          this.enqueueMutation({
+            id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            type: 'SHOPPING_UPDATE',
+            fridgeId,
+            productId: itemId,
+            payload: { is_checked: isChecked ? 1 : 0 },
+            timestamp: Date.now(),
+          });
+        } else {
+          notifySyncErrorToast(res.error);
+        }
       }
     } catch {
       this.enqueueMutation({
@@ -779,13 +844,17 @@ export const storage = {
     try {
       const res = await api.deleteShoppingItem(fridgeId, itemId);
       if (!res.success) {
-        this.enqueueMutation({
-          id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          type: 'SHOPPING_DELETE',
-          fridgeId,
-          productId: itemId,
-          timestamp: Date.now(),
-        });
+        if (isRetryableFailure(res) || isAuthFailure(res)) {
+          this.enqueueMutation({
+            id: `mut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            type: 'SHOPPING_DELETE',
+            fridgeId,
+            productId: itemId,
+            timestamp: Date.now(),
+          });
+        } else {
+          notifySyncErrorToast(res.error);
+        }
       }
     } catch {
       this.enqueueMutation({

@@ -94,4 +94,5 @@ export interface ApiResponse<T> {
   data?: T;
   error?: string;
   code?: string;
+  status?: number;
 }

@@ -131,7 +131,9 @@ function MainScreen() {
     }, actionLabel ? 5000 : 3500);
   }, []);
 
-  // Listen for background sync / storage toast notifications
+  const [authExpired, setAuthExpired] = useState(false);
+
+  // Listen for background sync / storage toast notifications and auth expiry events
   useEffect(() => {
     const handleToastEvent = (e: Event) => {
       const customEvent = e as CustomEvent<{ message?: string }>;
@@ -139,9 +141,14 @@ function MainScreen() {
         showToast(customEvent.detail.message);
       }
     };
+    const handleAuthExpired = () => {
+      setAuthExpired(true);
+    };
     window.addEventListener('smart_fridge_toast', handleToastEvent);
+    window.addEventListener('smart_fridge_auth_expired', handleAuthExpired);
     return () => {
       window.removeEventListener('smart_fridge_toast', handleToastEvent);
+      window.removeEventListener('smart_fridge_auth_expired', handleAuthExpired);
     };
   }, [showToast]);
 
@@ -334,6 +341,7 @@ function MainScreen() {
                 const processed = applyProductsWithAutoDiscard(serverProds, targetFridgeId);
                 setProducts(processed);
                 setSyncState('connected');
+                setAuthExpired(false);
               }
               const serverShop = await storage.fetchAndSyncShoppingItems(targetFridgeId);
               if (!unmounted && serverShop) {
@@ -388,6 +396,7 @@ function MainScreen() {
           setProducts(processed);
           setSyncState('connected');
           setLastSyncError(null);
+          setAuthExpired(false);
           if (isManual) {
             haptic.notification('success');
             showToast('Облачная синхронизация выполнена 🌿');
@@ -741,6 +750,22 @@ function MainScreen() {
 
   return (
     <div className="min-h-screen text-[#F1F5F4] px-4 py-5 max-w-md mx-auto space-y-4 pb-28">
+      {authExpired && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-amber-500/15 border border-amber-400/35 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-100"
+        >
+          <span>Сессия Telegram истекла. Перезапустите приложение, чтобы синхронизировать изменения.</span>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-400/25 hover:bg-amber-400/35 text-amber-50 font-semibold text-[11px] transition-colors"
+          >
+            Обновить
+          </button>
+        </div>
+      )}
+
       {/* Floating Toast Notification with Action button */}
       {toast && (
         <div className="fixed top-4 left-4 right-4 z-50 flex items-center justify-center animate-fadeIn pointer-events-none">

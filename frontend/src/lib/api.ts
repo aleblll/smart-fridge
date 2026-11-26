@@ -157,11 +157,20 @@ async function request<T>(
 
     if (!response.ok) {
       const errMsg = data?.error || `HTTP error ${response.status}: ${response.statusText}`;
+      const errCode = data?.code || `HTTP_${response.status}`;
       logger.error('API', `<-- ${response.status} ${url}: ${errMsg}`);
+      if (typeof window !== 'undefined' && (response.status === 401 || errCode === 'AUTH_EXPIRED')) {
+        window.dispatchEvent(
+          new CustomEvent('smart_fridge_auth_expired', {
+            detail: { code: errCode, error: errMsg },
+          })
+        );
+      }
       return {
         success: false,
         error: errMsg,
-        code: data?.code || `HTTP_${response.status}`,
+        code: errCode,
+        status: response.status,
       };
     }
 
@@ -258,7 +267,7 @@ export const api = {
   async updateProduct(
     fridgeId: string,
     productId: string,
-    updates: Partial<ProductItem>
+    updates: Partial<ProductItem> & { delta_consumed?: number }
   ): Promise<ApiResponse<{ product: ProductItem }>> {
     return request<{ product: ProductItem }>(
       `/fridges/${encodeURIComponent(fridgeId)}/products/${encodeURIComponent(productId)}`,
