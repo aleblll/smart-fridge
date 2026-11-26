@@ -696,6 +696,21 @@ describe('Cloudflare Worker Gateway & DTO Sanitizer', () => {
       expect(dataValid.ok).toBe(true);
     });
 
+    it('Webhook security: should reject /api/telegram-webhook when TELEGRAM_WEBHOOK_SECRET is missing in env (fail-closed)', async () => {
+      const req = new Request('https://edge.fridge.tma/api/telegram-webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'any-token',
+        },
+        body: JSON.stringify({ message: { text: '/start' } }),
+      });
+      const res = await worker.fetch(req, env);
+      expect(res.status).toBe(403);
+      const data = await res.json() as any;
+      expect(data.code).toBe('INVALID_WEBHOOK_SECRET');
+    });
+
     it('Webhook should claim invite code from /start command and join fridge', async () => {
       const db = getInMemoryD1();
       const now = new Date().toISOString();
@@ -707,9 +722,17 @@ describe('Cloudflare Worker Gateway & DTO Sanitizer', () => {
         'invite-family-code', 'fridge-family-123', 111, 5, 0, expiresAt, now
       ).run();
 
+      const webhookEnv = {
+        ...env,
+        TELEGRAM_WEBHOOK_SECRET: 'webhook-secret-token-xyz',
+      };
+
       const req = new Request('https://edge.fridge.tma/api/telegram-webhook', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'webhook-secret-token-xyz',
+        },
         body: JSON.stringify({
           message: {
             chat: { id: 555666 },
@@ -719,7 +742,7 @@ describe('Cloudflare Worker Gateway & DTO Sanitizer', () => {
         }),
       });
 
-      const res = await worker.fetch(req, env);
+      const res = await worker.fetch(req, webhookEnv);
       expect(res.status).toBe(200);
 
       // Verify member is added to fridge_members
@@ -1189,6 +1212,99 @@ describe('Cloudflare Worker Gateway & DTO Sanitizer', () => {
         status: 'healthy',
         version: '1.2.1',
       });
+    });
+
+    it('Security: should block cross-tenant product overwrite via ON CONFLICT(id) in single POST and batch POST, while allowing idempotent owner update', async () => {
+      const initDataA = await generateValidTelegramInitData(userA, TEST_BOT_TOKEN);
+      const initDataB = await generateValidTelegramInitData(userB, TEST_BOT_TOKEN);
+
+      const resA = await worker.fetch(new Request('https://edge.fridge.tma/api/fridges/my', {
+        headers: { 'Authorization': `tma ${initDataA}` },
+      }), env);
+      const fridgeA = ((await resA.json()) as any).fridges[0].id;
+
+      const resB = await worker.fetch(new Request('https://edge.fridge.tma/api/fridges/my', {
+        headers: { 'Authorization': `tma ${initDataB}` },
+      }), env);
+      const fridgeB = ((await resB.json()) as any).fridges[0].id;
+
+      const prodId = 'shared-collision-test-id';
+      const createRes = await worker.fetch(new Request(`https://edge.fridge.tma/api/fridges/${fridgeA}/products`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `tma ${initDataA}`,
+        },
+        body: JSON.stringify({
+          id: prodId,
+          name: 'Молоко Семьи А',
+          quantity: 2,
+          expires_at: '2026-12-10',
+        }),
+      }), env);
+      expect(createRes.status).toBe(201);
+
+      // User B tries to hijack product via single POST
+      const hijackSingle = await worker.fetch(new Request(`https://edge.fridge.tma/api/fridges/${fridgeB}/products`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `tma ${initDataB}`,
+        },
+        body: JSON.stringify({
+          id: prodId,
+          name: 'Украдено Б',
+          quantity: 99,
+          expires_at: '2026-12-20',
+        }),
+      }), env);
+      expect(hijackSingle.status).toBe(403);
+
+      // User B tries to hijack product via batch POST
+      const hijackBatch = await worker.fetch(new Request(`https://edge.fridge.tma/api/fridges/${fridgeB}/products/batch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `tma ${initDataB}`,
+        },
+        body: JSON.stringify({
+          items: [{
+            id: prodId,
+            name: 'Украдено Батч',
+            quantity: 99,
+            expires_at: '2026-12-20',
+          }],
+        }),
+      }), env);
+      expect(hijackBatch.status).toBe(403);
+
+      // Verify Fridge A product is intact
+      const getA = await worker.fetch(new Request(`https://edge.fridge.tma/api/fridges/${fridgeA}/products`, {
+        headers: { 'Authorization': `tma ${initDataA}` },
+      }), env);
+      const listA = ((await getA.json()) as any).products;
+      const intact = listA.find((p: any) => p.id === prodId);
+      expect(intact).toBeDefined();
+      expect(intact.fridge_id).toBe(fridgeA);
+      expect(intact.name).toBe('Молоко Семьи А');
+
+      // Owner A can still idempotently update own product
+      const ownerUpdate = await worker.fetch(new Request(`https://edge.fridge.tma/api/fridges/${fridgeA}/products`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `tma ${initDataA}`,
+        },
+        body: JSON.stringify({
+          id: prodId,
+          name: 'Молоко Семьи А Обновлено',
+          quantity: 3,
+          expires_at: '2026-12-10',
+        }),
+      }), env);
+      expect(ownerUpdate.status).toBe(201);
+      const updatedData = await ownerUpdate.json() as any;
+      expect(updatedData.product.name).toBe('Молоко Семьи А Обновлено');
     });
   });
 });

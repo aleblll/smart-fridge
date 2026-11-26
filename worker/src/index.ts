@@ -1302,8 +1302,8 @@ export default {
     if (request.method === 'POST' && (normalizedPath === '/api/telegram-webhook' || normalizedPath === '/telegram-webhook')) {
       const expectedSecret = env.TELEGRAM_WEBHOOK_SECRET;
       const receivedSecret = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
-      if (expectedSecret && (!receivedSecret || !timingSafeCompare(receivedSecret, expectedSecret))) {
-        return jsonResponse({ error: 'Forbidden: invalid webhook secret', code: 'INVALID_WEBHOOK_SECRET' }, 403, corsHeaders);
+      if (!expectedSecret || !receivedSecret || !timingSafeCompare(receivedSecret, expectedSecret)) {
+        return jsonResponse({ error: 'Forbidden: invalid or missing webhook secret', code: 'INVALID_WEBHOOK_SECRET' }, 403, corsHeaders);
       }
 
       try {
@@ -2083,7 +2083,6 @@ export default {
                     notify_before_days, status, added_by, created_at, updated_at, deleted_at
                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                   ON CONFLICT(id) DO UPDATE SET
-                    fridge_id = excluded.fridge_id,
                     name = excluded.name,
                     canonical_name = excluded.canonical_name,
                     category = excluded.category,
@@ -2098,6 +2097,7 @@ export default {
                     notify_before_days = excluded.notify_before_days,
                     status = excluded.status,
                     updated_at = excluded.updated_at
+                  WHERE products.fridge_id = excluded.fridge_id
                 `).bind(
                   sanitized.id, fridgeId, sanitized.name, sanitized.canonical_name, sanitized.category,
                   sanitized.barcode || null, sanitized.storage_type, sanitized.quantity, sanitized.unit,
@@ -2133,6 +2133,16 @@ export default {
               );
             }
 
+            if (createdProducts.length > 0) {
+              const placeholders = createdProducts.map(() => '?').join(', ');
+              const foreignProduct = await db.prepare(
+                `SELECT id FROM products WHERE id IN (${placeholders}) AND fridge_id != ? LIMIT 1`
+              ).bind(...createdProducts.map((p) => p.id), fridgeId).first<any>();
+              if (foreignProduct) {
+                return jsonResponse({ error: 'Access denied: one or more product IDs belong to another fridge', code: 'ACCESS_DENIED' }, 403, corsHeaders);
+              }
+            }
+
             if (stmts.length > 0) {
               try {
                 await db.batch(stmts);
@@ -2148,7 +2158,6 @@ export default {
                         notify_before_days, status, added_by, created_at, updated_at, deleted_at
                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                       ON CONFLICT(id) DO UPDATE SET
-                        fridge_id = excluded.fridge_id,
                         name = excluded.name,
                         category = excluded.category,
                         storage_type = excluded.storage_type,
@@ -2159,6 +2168,7 @@ export default {
                         notify_before_days = excluded.notify_before_days,
                         status = excluded.status,
                         updated_at = excluded.updated_at
+                      WHERE products.fridge_id = excluded.fridge_id
                     `).bind(
                       p.id, fridgeId, p.name, p.category, p.storage_type,
                       p.quantity, p.unit, p.opened_at, p.expires_at,
@@ -2243,6 +2253,13 @@ export default {
               ? payload.id.trim()
               : `prod-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
 
+            const existingById = await db.prepare(
+              'SELECT fridge_id FROM products WHERE id = ?'
+            ).bind(prodId).first<{ fridge_id: string }>();
+            if (existingById && existingById.fridge_id !== fridgeId) {
+              return jsonResponse({ error: 'Access denied: product ID belongs to another fridge', code: 'ACCESS_DENIED' }, 403, corsHeaders);
+            }
+
             const now = new Date().toISOString();
 
             try {
@@ -2253,7 +2270,6 @@ export default {
                   notify_before_days, status, added_by, created_at, updated_at, deleted_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(id) DO UPDATE SET
-                  fridge_id = excluded.fridge_id,
                   name = excluded.name,
                   canonical_name = excluded.canonical_name,
                   category = excluded.category,
@@ -2268,6 +2284,7 @@ export default {
                   notify_before_days = excluded.notify_before_days,
                   status = excluded.status,
                   updated_at = excluded.updated_at
+                WHERE products.fridge_id = excluded.fridge_id
               `).bind(
                 prodId, fridgeId, name, canonicalName, category, barcode, storageType,
                 quantity, unit, isDiscrete, openedAt, payload.expires_at, afterOpeningHours,
@@ -2282,7 +2299,6 @@ export default {
                   notify_before_days, status, added_by, created_at, updated_at, deleted_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(id) DO UPDATE SET
-                  fridge_id = excluded.fridge_id,
                   name = excluded.name,
                   category = excluded.category,
                   storage_type = excluded.storage_type,
@@ -2293,6 +2309,7 @@ export default {
                   notify_before_days = excluded.notify_before_days,
                   status = excluded.status,
                   updated_at = excluded.updated_at
+                WHERE products.fridge_id = excluded.fridge_id
               `).bind(
                 prodId, fridgeId, name, category, storageType,
                 quantity, unit, openedAt, payload.expires_at,
